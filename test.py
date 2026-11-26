@@ -39,14 +39,20 @@ class FakeScr:
         return ""
 
 
-def make_app(root, keys, exclude_caches=False, **kwargs):
+def make_app(root, keys, exclude_caches=False, sel=None, **kwargs):
     scr = FakeScr()
     a = kd.App(scr, root, exclude_caches=exclude_caches, **kwargs)
     a._scan()
     wait_scan(a)
+    if sel is not None:
+        for i, e in enumerate(a.entries):
+            if e.name == sel:
+                a.cursor = i
+                break
     for k in keys:
         a.draw()
         a.handle_key(k)
+        wait_delete(a)
         wait_scan(a)
     a.draw()
     return a, scr
@@ -56,6 +62,14 @@ def wait_scan(a, deadline=20):
     t0 = time.time()
     while a.scanning and time.time() - t0 < deadline:
         time.sleep(0.02)
+
+
+def wait_delete(a, deadline=10):
+    t0 = time.time()
+    while (a._deleting or a._delete_result is not None) and time.time() - t0 < deadline:
+        a._tick()
+        time.sleep(0.02)
+    wait_scan(a)
 
 
 def main():
@@ -103,11 +117,11 @@ def main():
     assert "added" in scr.last_status(), scr.last_status()
 
     # 4. i again toggles the same entry off (comments it out)
-    a, scr = make_app(root, [ord("j"), ord("I")])
+    a, scr = make_app(root, [ord("I")], sel="b.txt")
     assert open(os.path.join(root, ".kopiaignore")).read() == "# kopiadu\n#b.txt\n"
     assert "commented" in scr.last_status(), scr.last_status()
     # 4b. third press re-enables it
-    a, scr = make_app(root, [ord("j"), ord("I")])
+    a, scr = make_app(root, [ord("I")], sel="b.txt")
     assert open(os.path.join(root, ".kopiaignore")).read() == "# kopiadu\nb.txt\n"
     assert "added" in scr.last_status(), scr.last_status()
 
@@ -138,7 +152,7 @@ def main():
     assert "cannot" in scr.last_status(), scr.last_status()
 
     # 7. nearest ignore: existing .kopiaignore in root is found, pattern relative
-    a, scr = make_app(root, [ord("j"), ord("j"), ord("i")])
+    a, scr = make_app(root, [ord("i")], sel="c.txt")
     assert "added" in scr.last_status(), scr.last_status()
     assert open(os.path.join(root, ".kopiaignore")).read() == "# kopiadu\nb.txt\nc.txt\n"
 
@@ -161,12 +175,12 @@ def main():
     a, scr = make_app(root, [ord("e")])
     # cursor on first (a/, a directory) -> "no extension to ignore"
     assert "no extension" in scr.last_status(), scr.last_status()
-    # entries: a(5000), b.txt(2000), c.txt(100), x.log(10); j -> b.txt -> .txt
-    a, scr = make_app(root, [ord("j"), ord("e")])
+    # entries: a(5000), b.txt(2000), c.txt(100), x.log(10); select b.txt -> .txt
+    a, scr = make_app(root, [ord("e")], sel="b.txt")
     assert open(os.path.join(root, ".kopiaignore")).read() == "# kopiadu\n*.log\nb.txt\n*.txt\n"
 
     # 7d. e again toggles the extension off
-    a, scr = make_app(root, [ord("j"), ord("e")])
+    a, scr = make_app(root, [ord("e")], sel="b.txt")
     assert open(os.path.join(root, ".kopiaignore")).read() == "# kopiadu\n*.log\nb.txt\n#*.txt\n"
 
     # 8. navigation: Enter into a/ (fresh entries, no stale parent), then back with cursor on a
@@ -178,7 +192,7 @@ def main():
     assert a.selected() and a.selected().name == "a", (a.cursor, a.entries)
 
     # 9. delete: confirm flow (relative path in notification)
-    a, scr = make_app(root, [ord("j"), ord("d"), ord("y")])
+    a, scr = make_app(root, [ord("d"), ord("y")], sel="b.txt")
     assert not os.path.exists(os.path.join(root, "b.txt"))
     assert "deleted b.txt" in scr.last_status(), scr.last_status()
     # dir delete
@@ -189,6 +203,39 @@ def main():
     a, scr = make_app(root, [ord("d"), ord("n")])
     assert os.path.exists(os.path.join(root, "c.txt"))
     assert "cancelled" in scr.last_status()
+
+    # 9b. n creates an empty .kopiaignore; I toggles into it
+    nnd = os.path.join(root, "nn")
+    os.makedirs(nnd)
+    open(os.path.join(nnd, "q.txt"), "w").close()
+    a, scr = make_app(nnd, [ord("n")])
+    assert open(os.path.join(nnd, ".kopiaignore")).read() == "# kopiadu\n"
+    assert "created" in scr.last_status(), scr.last_status()
+    a, scr = make_app(nnd, [ord("I")], sel="q.txt")
+    assert open(os.path.join(nnd, ".kopiaignore")).read() == "# kopiadu\nq.txt\n"
+    assert "added" in scr.last_status(), scr.last_status()
+
+    # 9c. unwritable .kopiaignore: graceful status, no crash
+    udir = os.path.join(root, "unwritable")
+    os.makedirs(udir)
+    open(os.path.join(udir, "z.txt"), "w").close()
+    ig = os.path.join(udir, ".kopiaignore")
+    with open(ig, "w") as f:
+        f.write("old\n")
+    os.chmod(ig, 0o444)
+    a, scr = make_app(udir, [ord("I")], sel="z.txt")
+    assert "cannot write" in scr.last_status(), scr.last_status()
+    assert open(ig).read() == "old\n"
+    os.chmod(ig, 0o644)
+
+    # 9d. refresh reuses fully scanned unchanged entries (same objects)
+    a, scr = make_app(root, [])
+    ids = {e.name: id(e) for e in a.entries}
+    sizes = {e.name: e.size for e in a.entries}
+    a.action_refresh()
+    wait_scan(a, 30)
+    assert {e.name: id(e) for e in a.entries} == ids
+    assert {e.name: e.size for e in a.entries} == sizes
 
     # 10. copy to clipboard
     a, scr = make_app(root, [ord("y")])
@@ -236,8 +283,18 @@ def main():
     row = [ln for ln in scr.lines if ln[0] >= 3 and ".m4a" in ln[2]]
     assert row, scr.lines
     assert row[0][3] == (a._dim,), row[0]
+    assert "0.0%" in row[0][2], row[0][2]
+    srow = [ln for ln in scr.lines if ln[0] >= 3 and "s.txt" in ln[2]]
+    assert "0.0%" not in srow[0][2], srow[0][2]
     # totals line counts ignored
     assert any("ignored" in s for _, _, s, _ in scr.lines), scr.lines
+    # nested cache inside an ignored dir must not double-subtract:
+    # non-ignored bytes = .kopiaignore 15 + deep 6 + s.txt 5 = 26
+    with open(os.path.join(d, "output", "CACHEDIR.TAG"), "w") as f:
+        f.write(kd.CACHE_TAG_CONTENT)
+    a, scr = make_app(d, [], exclude_caches=True)
+    trow = [ln for ln in scr.lines if "total" in ln[2]]
+    assert "26 B" in trow[0][2], trow[0][2]
     # entering deep: x/ is ignored via **/
     a, scr = make_app(d, [ord("j"), ord("l")])
     assert a.path == os.path.join(d, "deep")
@@ -265,6 +322,64 @@ def main():
     # i on a file already covered by *.mkv -> already ignored
     a, scr = make_app(d, [ord("j"), ord("i")])
     assert "already ignored" in scr.last_status(), scr.last_status()
+    shutil.rmtree(d)
+
+    # 16. apparent/disk sizing: dirs are file bytes only (no dir's own
+    # size); `a` toggles the displayed metric; cursor stays on the entry
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, "sub"))
+    with open(os.path.join(d, "sub", "f.bin"), "wb") as f:
+        f.write(b"x" * 5000)
+    a, scr = make_app(d, [])
+    assert a.entries[0].name == "sub"
+    assert a.entries[0].size == 5000, a.entries[0].size
+    assert a.entries[0].size_a == 5000
+    st = os.stat(os.path.join(d, "sub", "f.bin"))
+    assert a.entries[0].size_d == st.st_blocks * 512, a.entries[0].size_d
+    # toggle: disk mode shows allocated bytes, cursor stays on the entry
+    a, scr = make_app(d, [ord("a")])
+    assert a.mode == "disk"
+    assert "disk: disk" in scr.last_status(), scr.last_status()
+    assert a.entries[0].size == st.st_blocks * 512
+    assert a.cursor == 0
+    # toggle back
+    a, scr = make_app(d, [ord("a"), ord("a")])
+    assert a.mode == "apparent" and a.entries[0].size == 5000
+    shutil.rmtree(d)
+
+    # 17. backup vs disk columns: ignored dirs count 0 in the backup
+    # column; entering an ignored dir shows 0 B / 0.0% for everything
+    d = tempfile.mkdtemp()
+    with open(os.path.join(d, ".kopiaignore"), "w") as f:
+        f.write("out/\n")
+    os.makedirs(os.path.join(d, "out"))
+    with open(os.path.join(d, "out", "big.bin"), "wb") as f:
+        f.write(b"x" * 4000)
+    with open(os.path.join(d, "keep.bin"), "wb") as f:
+        f.write(b"y" * 1000)
+    a, scr = make_app(d, [])
+    names = [e.name for e in a.entries]
+    assert names == ["keep.bin", ".kopiaignore", "out"], names
+    out = a.entries[2]
+    assert out.size == 4000 and out.bk == 0, (out.size, out.bk)
+    orow = [ln for ln in scr.lines if ln[0] >= 3 and "out" in ln[2]]
+    assert " 0 B" in orow[0][2] and "3.9 KiB" in orow[0][2], orow[0][2]
+    assert "0.0%" in orow[0][2], orow[0][2]
+    krow = [ln for ln in scr.lines if ln[0] >= 3 and "keep.bin" in ln[2]]
+    assert "1000 B" in krow[0][2] and "99.5%" in krow[0][2], krow[0][2]
+    # the total is the backup sum only (ignored bytes excluded)
+    trow = [ln for ln in scr.lines if "total" in ln[2]]
+    assert "1005 B" in trow[0][2], trow[0][2]
+    # entering the ignored dir: everything shows 0 B / 0.0%
+    a, scr = make_app(d, [ord("j"), ord("j"), ord("l")])
+    assert a.path == os.path.join(d, "out"), a.path
+    assert a.dir_ignored is True
+    assert all(e.ignored for e in a.entries), a.entries
+    brows = [ln for ln in scr.lines if 3 <= ln[0] <= 36 and "big.bin" in ln[2]]
+    assert brows, scr.lines
+    assert all(" 0 B" in ln[2] and "0.0%" in ln[2] for ln in brows), brows
+    trow = [ln for ln in scr.lines if "total" in ln[2]]
+    assert "0 B" in trow[-1][2], trow[-1][2]
     shutil.rmtree(d)
 
     print("all checks passed")

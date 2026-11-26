@@ -1,9 +1,10 @@
 # kopiadu
 
-ncdu-like terminal browser for the local disk, built to keep the MacPro kopia
-backups clean. It shows the size of each entry in the current directory and
-writes the cleanup actions directly to the disk, so the next snapshot skips
-them.
+ncdu-like terminal browser for the local disk, built to keep kopia
+backups clean. It shows two size columns per entry: the backup size (what
+the backup would actually add, with `.kopiaignore` rules applied) and the
+local on-disk size, and writes the cleanup actions directly to the disk, so
+the next snapshot skips them.
 
 ## Usage
 
@@ -24,6 +25,14 @@ ancestor, matched like gitignore) are shown in a faint color; the totals line
 counts them (`N ignored`). The `scan` column shows `>` on the entry currently
 being scanned and `…` on entries still waiting.
 
+The `backup` column shows the bytes the backup would add from that subtree:
+ignored entries and everything inside them count as `0 B`, and the bar and
+the `pct` column follow the backup size. When you enter a directory that is
+itself ignored, every entry shows `0 B` / `0.0%`. The `disk` column shows the
+local on-disk size of the entry; `a` toggles it between the apparent bytes
+(`st_size`) and the allocated blocks (`st_blocks`). `F2` also drops the
+cached bytes from the backup column.
+
 | Key | Action |
 |---|---|
 | `j` / `k` / arrows | move cursor |
@@ -37,8 +46,10 @@ being scanned and `…` on entries still waiting.
 | `c` | write `CACHEDIR.TAG` in the selected directory (directories only) |
 | `F1` | show the key reference |
 | `F2` | exclude cache dirs from the total (toggle); `--exclude-caches` starts with it on |
+| `a` | toggle the disk column between apparent and allocated size |
+| `n` | create an empty `.kopiaignore` in the current directory (with the `# kopiadu` header); pressing `I` afterwards toggles patterns into it |
 | `y` | copy the selected path to the clipboard (macOS `pbcopy`) |
-| `d` | delete the selected path (press `y` to confirm) |
+| `d` | delete the selected path in the background (press `y` to confirm); the screen stays responsive and the directory rescans when the delete finishes |
 | `r` | rescan the current directory |
 | `q` | quit |
 
@@ -69,6 +80,8 @@ The listing is visible immediately, and children are scanned depth-first in
 a background thread: each entry's size is computed in place, so you can
 navigate into a directory while its scan is still running. The `>` marker
 shows the entry currently being scanned, `…` marks entries still waiting, and
-the header shows the current sub-path and a `done/total` count. Sizes are
+the header shows the current sub-path and a `done/total` count. The walk
+also applies `.kopiaignore` files as it descends, so the backup column is
+computed per subtree and never double-counts nested cache bytes. Sizes are
 cached per directory, and the parent view is restored instantly when you go
 back. Symlinks and unreadable paths are skipped, matching what kopia would do.

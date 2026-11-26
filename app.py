@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """kopiadu: ncdu-like disk browser to keep kopia backups clean.
 
-Navigates the local home tree, shows sizes per entry, and lets you:
+Navigates the local home tree, shows two size columns per entry (the
+backup size: what the backup would add, ignoring .kopiaignore entries;
+and the on-disk size) and lets you:
   - add the selected path to the nearest existing .kopiaignore
   - create/append a .kopiaignore in the current directory
   - mark a directory as a cache (CACHEDIR.TAG)
@@ -20,6 +22,7 @@ Keys:
   y              copy selected path to clipboard
   d              delete selected path (needs confirm)
   r              rescan current directory
+  a              toggle disk column apparent (st_size) vs allocated (st_blocks)
   F1             show this help
   F2             exclude cache dirs from total (toggle)
   q              quit
@@ -38,6 +41,15 @@ CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_CONTENT = "Signature: 8a477f597d28d172789f06886806bcfd\n"
 
 
+def read_patterns(file):
+    try:
+        with open(file) as fh:
+            return [ln.strip() for ln in fh
+                    if ln.strip() and not ln.startswith("#")]
+    except OSError:
+        return []
+
+
 def ignore_rules(path):
     """Collect .kopiaignore files from path and its ancestors, up to home.
 
@@ -50,11 +62,7 @@ def ignore_rules(path):
     while True:
         f = os.path.join(cur, IGNORE_FILE)
         if os.path.isfile(f):
-            try:
-                with open(f) as fh:
-                    pats = [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
-            except OSError:
-                pats = []
+            pats = read_patterns(f)
             if pats:
                 rules.append((cur, pats))
         if cur == home or cur == "/" or os.path.dirname(cur) == cur:
@@ -63,46 +71,75 @@ def ignore_rules(path):
     return rules
 
 
-def pattern_matches(pat, e, rel):
-    """gitignore-style: one pattern against one entry, rel = path to base."""
+def pattern_matches(pat, name, is_dir, rel):
+    """gitignore-style: one pattern against one entry, rel = path to base.
+
+    For a file, the dir components of its path are checked, so `foo/`
+    covers `foo/bar` and `foo/bar/baz` (the file's own last component
+    is not a dir).
+    """
     if pat.startswith("/"):
         return False
-    if pat.endswith("/"):
-        if not e.is_dir:
-            return False
+    dir_only = pat.endswith("/")
+    if dir_only:
         pat = pat.rstrip("/")
     if pat.startswith("**/"):
         pat = pat[3:]
     if "/" not in pat:
-        return fnmatch.fnmatch(e.name, pat)
+        if is_dir:
+            return fnmatch.fnmatch(name, pat)
+        # a file: its own basename matches only non-dir-only patterns;
+        # any dir component matches regardless (dir rule covers the dir)
+        if dir_only:
+            return any(
+                fnmatch.fnmatch(c, pat) for c in rel.split("/")[:-1]
+            )
+        return any(fnmatch.fnmatch(c, pat) for c in rel.split("/"))
+    if not is_dir:
+        parts = rel.split("/")[:-1]
+        return parts and (
+            fnmatch.fnmatch("/".join(parts), pat)
+            or any(fnmatch.fnmatch(p, pat) for p in parts)
+        )
     return fnmatch.fnmatch(rel, pat) or rel.endswith("/" + pat)
 
 
-def is_ignored(e, rules):
+def is_ignored(name, path, is_dir, rules):
     """Whether the entry is covered by any of the collected ignore rules."""
     for base, pats in rules:
         try:
-            rel = os.path.relpath(e.path, base)
+            rel = os.path.relpath(path, base)
         except ValueError:
             continue
         for pat in pats:
-            if pattern_matches(pat, e, rel):
+            if pattern_matches(pat, name, is_dir, rel):
                 return True
     return False
 
 
 class Entry:
-    __slots__ = ("name", "path", "size", "cache", "is_dir", "is_cache", "state", "ignored")
+    __slots__ = (
+        "name", "path", "size", "cache", "is_dir", "is_cache", "state",
+        "ignored", "size_a", "size_d", "cache_a", "cache_d", "bk", "bk_c",
+        "mtime",
+    )
 
     def __init__(self, name, path, size, is_dir, state="pending", is_cache=False):
         self.name = name
         self.path = path
         self.size = size
         self.cache = 0
+        self.mtime = None
         self.is_dir = is_dir
         self.is_cache = is_cache
         self.state = state
         self.ignored = False
+        self.size_a = size
+        self.size_d = size
+        self.cache_a = 0
+        self.cache_d = 0
+        self.bk = 0
+        self.bk_c = 0
 
 
 def human(n):
@@ -116,10 +153,11 @@ def human(n):
 
 
 class App:
-    def __init__(self, stdscr, start, exclude_caches=False):
+    def __init__(self, stdscr, start, exclude_caches=False, mode="apparent"):
         self.stdscr = stdscr
         self.path = os.path.abspath(start)
         self.exclude_caches = exclude_caches
+        self.mode = mode
         self._dim = curses.A_DIM
         try:
             curses.start_color()
@@ -142,6 +180,9 @@ class App:
         self.quit = False
         self._cache = {}
         self._scan_version = 0
+        self.dir_ignored = False
+        self._deleting = False
+        self._delete_result = None
 
     # --- scanning ---
 
@@ -166,31 +207,59 @@ class App:
             children = []
         self.entries = []
         rules = ignore_rules(path)
+        prev = {e.path: e for e in self._cache.get(path, [])}
+        # if the current dir itself is excluded by a parent rule, nothing
+        # inside it is added to the backup: all entries show 0%
+        self.dir_ignored = is_ignored(
+            os.path.basename(path), path, True, rules
+        )
         for c in children:
             try:
-                if c.is_dir(follow_symlinks=False):
-                    ent = Entry(c.name, c.path, 0, True)
-                    ent.is_cache = os.path.exists(os.path.join(c.path, CACHE_TAG))
-                    ent.ignored = is_ignored(ent, rules)
-                    self.entries.append(ent)
-                elif c.is_file(follow_symlinks=False):
-                    ent = Entry(c.name, c.path, 0, False)
-                    ent.ignored = is_ignored(ent, rules)
-                    self.entries.append(ent)
+                is_dir = c.is_dir(follow_symlinks=False)
+                if not is_dir and not c.is_file(follow_symlinks=False):
+                    continue
+                ignored = self.dir_ignored or is_ignored(
+                    c.name, c.path, is_dir, rules
+                )
+                try:
+                    mt = c.stat(follow_symlinks=False).st_mtime_ns
+                except OSError:
+                    mt = None
+                pe = prev.get(c.path)
+                # entries fully scanned with unchanged mtime and ignored
+                # flag keep their sizes; the worker skips them.
+                if (
+                    pe is not None
+                    and pe.state == "done"
+                    and mt is not None
+                    and pe.mtime == mt
+                    and pe.ignored == ignored
+                ):
+                    self.entries.append(pe)
+                    continue
+                ent = Entry(c.name, c.path, 0, is_dir)
+                ent.mtime = mt
+                if is_dir:
+                    ent.is_cache = os.path.exists(
+                        os.path.join(c.path, CACHE_TAG)
+                    )
+                ent.ignored = ignored
+                self.entries.append(ent)
             except OSError:
                 continue
-        self._pending = len(self.entries)
-        self._active = self.entries[0] if self.entries else None
+        todo = [e for e in self.entries if e.state != "done"]
+        self._pending = len(todo)
+        self._active = todo[0] if todo else None
         self._active_sub = None
         self.cursor = 0
         self.top = 0
         threading.Thread(
             target=self._scan_worker,
-            args=(path, version, list(self.entries)),
+            args=(path, version, list(self.entries), rules),
             daemon=True,
         ).start()
 
-    def _scan_worker(self, path, version, entries):
+    def _scan_worker(self, path, version, entries, rules):
         # Depth-first: each child's subtree is fully walked before the next
         # sibling; sizes are partial until the walk completes. Each entry
         # records its cache bytes (subtree dirs tagged with CACHEDIR.TAG) so
@@ -198,42 +267,53 @@ class App:
         for e in entries:
             if version != self._scan_version:
                 return
+            if e.state == "done":
+                continue
             self._active = e
             e.state = "active"
             self._active_sub = e.path
             if e.is_dir:
-                sizes = self._walk(e.path, version, e)
+                sizes = self._walk(e.path, version, e, rules)
                 if sizes is None:
                     return
-                e.size, e.cache = sizes
             else:
                 try:
-                    e.size = os.stat(e.path).st_size
+                    st = os.stat(e.path)
+                    e.size_a = st.st_size
+                    e.size_d = st.st_blocks * 512
                 except OSError:
-                    e.size = 0
+                    e.size_a = e.size_d = 0
+                e.bk = 0 if e.ignored else e.size_a
+                e.size = e.size_a if self.mode == "apparent" else e.size_d
             e.state = "done"
             self._pending -= 1
         self._active = None
         self._active_sub = None
         if version != self._scan_version:
             return
-        entries.sort(key=lambda x: -x.size)
+        entries.sort(key=lambda x: -x.bk)
         self._cache[path] = entries
         self.entries = entries
         self.cursor = min(self.cursor, max(0, len(entries) - 1))
         self.scanning = False
         self._apply_pending()
 
-    def _walk(self, path, version, entry):
+    def _walk(self, path, version, entry, rules):
         # Iterative post-order walk: each node accumulates its own file
         # bytes and child totals; a tagged directory's whole subtree is
-        # counted as cache. Returns (total, cache) for the subtree.
-        root = {"total": 0, "cache": 0, "children": None, "is_cache": False}
-        stack = [(path, root, None)]
+        # counted as cache. Both the apparent (st_size) and the allocated
+        # (st_blocks) byte counts are tracked; the displayed size/cache
+        # fields follow the current mode. The subtree's own .kopiaignore
+        # files are added as rules as they are encountered, so the
+        # backup column (bk) counts only bytes the backup would add:
+        # non-ignored files, and the non-ignored cache bytes.
+        root = {"total_a": 0, "total_d": 0, "cache_a": 0, "cache_d": 0,
+                "bk": 0, "bk_c": 0, "children": None, "is_cache": False}
+        stack = [(path, root, None, rules)]
         while stack:
             if version != self._scan_version:
                 return None
-            d, meta, parent = stack[-1]
+            d, meta, parent, rules = stack[-1]
             if meta["children"] is None:
                 try:
                     it = os.scandir(d)
@@ -241,6 +321,11 @@ class App:
                     it = None
                 children = {}
                 is_cache = False
+                # the directory's own .kopiaignore adds rules with base d
+                if os.path.isfile(os.path.join(d, IGNORE_FILE)):
+                    pats = read_patterns(os.path.join(d, IGNORE_FILE))
+                    if pats:
+                        rules = rules + [(d, pats)]
                 if it is not None:
                     with it:
                         for c in it:
@@ -249,37 +334,88 @@ class App:
                             try:
                                 if c.is_dir(follow_symlinks=False):
                                     children[c.path] = {
-                                        "total": 0,
-                                        "cache": 0,
-                                        "children": None,
-                                        "is_cache": False,
+                                        "total_a": 0, "total_d": 0,
+                                        "cache_a": 0, "cache_d": 0,
+                                        "bk": 0, "bk_c": 0,
+                                        "children": None, "is_cache": False,
                                     }
                                 elif c.is_file(follow_symlinks=False):
-                                    meta["total"] += c.stat(
-                                        follow_symlinks=False
-                                    ).st_size
+                                    st = c.stat(follow_symlinks=False)
+                                    meta["total_a"] += st.st_size
+                                    meta["total_d"] += st.st_blocks * 512
+                                    if not is_ignored(
+                                        c.name, c.path, False, rules
+                                    ):
+                                        meta["bk"] += st.st_size
                                     if c.name == CACHE_TAG:
                                         is_cache = True
                             except OSError:
                                 continue
-                entry.size = meta["total"]
+                entry.size = self._display(meta)
+                entry.bk = meta["bk"]
                 meta["children"] = children
                 meta["is_cache"] = is_cache
                 for p, child in children.items():
-                    stack.append((p, child, meta))
+                    stack.append((p, child, meta, rules))
             else:
                 stack.pop()
+                if meta["is_cache"]:
+                    meta["bk_c"] = meta["bk"]
                 if parent is not None:
-                    parent["total"] += meta["total"]
+                    parent["total_a"] += meta["total_a"]
+                    parent["total_d"] += meta["total_d"]
                     if meta["is_cache"]:
-                        parent["cache"] += meta["total"]
+                        parent["cache_a"] += meta["total_a"]
+                        parent["cache_d"] += meta["total_d"]
+                        parent["bk_c"] += meta["bk"]
                     else:
-                        parent["cache"] += meta["cache"]
+                        parent["cache_a"] += meta["cache_a"]
+                        parent["cache_d"] += meta["cache_d"]
+                        parent["bk_c"] += meta["bk_c"]
+                    parent["bk"] += meta["bk"]
                 else:
                     if meta["is_cache"]:
-                        root["cache"] += meta["total"]
-                    entry.size = root["total"]
-        return root["total"], root["cache"]
+                        root["cache_a"] += meta["total_a"]
+                        root["cache_d"] += meta["total_d"]
+                        root["bk_c"] += meta["bk"]
+                    self._set_sizes(entry, root)
+        return True
+
+    def _display(self, meta):
+        return meta["total_a"] if self.mode == "apparent" else meta["total_d"]
+
+    def _set_sizes(self, entry, meta):
+        entry.size_a = meta["total_a"]
+        entry.size_d = meta["total_d"]
+        entry.cache_a = meta["cache_a"]
+        entry.cache_d = meta["cache_d"]
+        entry.bk = meta["bk"]
+        entry.bk_c = meta["bk_c"]
+        if entry.ignored:
+            entry.bk = entry.bk_c = 0
+        if self.mode == "apparent":
+            entry.size, entry.cache = meta["total_a"], meta["cache_a"]
+        else:
+            entry.size, entry.cache = meta["total_d"], meta["cache_d"]
+
+    def _toggle_mode(self):
+        # switch apparent/disk sizing; re-apply to all cached views and
+        # re-sort, keeping the cursor on the same entry
+        self.mode = "disk" if self.mode == "apparent" else "apparent"
+        for entries in list(self._cache.values()) + [self.entries]:
+            for e in entries:
+                if self.mode == "apparent":
+                    e.size, e.cache = e.size_a, e.cache_a
+                else:
+                    e.size, e.cache = e.size_d, e.cache_d
+        sel = self.entries[self.cursor] if self.entries else None
+        self.entries.sort(key=lambda x: -x.bk)
+        if sel is not None:
+            for i, e in enumerate(self.entries):
+                if e.name == sel.name:
+                    self.cursor = i
+                    break
+        self.status = "disk: " + self.mode
 
     def _apply_pending(self):
         if not self._pending_select:
@@ -351,18 +487,26 @@ class App:
         commented = "#" + pattern
         rel = os.path.relpath(entry.path, os.path.dirname(file))
         if not os.path.isfile(file):
-            with open(file, "w") as f:
-                f.write("# kopiadu\n" + pattern + "\n")
+            try:
+                with open(file, "w") as f:
+                    f.write("# kopiadu\n" + pattern + "\n")
+            except OSError as exc:
+                self.status = f"cannot create {file}: {exc.strerror}"
+                return "denied"
             return "on"
-        with open(file) as f:
-            lines = f.read().splitlines()
+        try:
+            with open(file) as f:
+                lines = f.read().splitlines()
+        except OSError as exc:
+            self.status = f"cannot read {file}: {exc.strerror}"
+            return "denied"
         for line in lines:
             if line.startswith("#") or line == pattern:
                 continue
             if any(c in pattern for c in "*?["):
                 # a glob pattern is not redundant with other lines
                 continue
-            if pattern_matches(line, entry, rel):
+            if pattern_matches(line, entry.name, entry.is_dir, rel):
                 return None
         out = []
         state = None
@@ -378,12 +522,18 @@ class App:
         if state is None:
             out.append(pattern)
             state = "on"
-        with open(file, "w") as f:
-            f.write("\n".join(out) + "\n")
+        try:
+            with open(file, "w") as f:
+                f.write("\n".join(out) + "\n")
+        except OSError as exc:
+            self.status = f"cannot write {file}: {exc.strerror}"
+            return "denied"
         return state
 
     def apply_ignore(self, file, e, pattern=None):
         state = self.append_ignore(e, file, pattern)
+        if state == "denied":
+            return
         what = pattern if pattern is not None else self.rel(e)
         label = IGNORE_FILE if file == os.path.join(self.path, IGNORE_FILE) else file
         if state == "on":
@@ -397,8 +547,13 @@ class App:
     def _refresh_ignored(self):
         """Recompute the ignored flags of the current view from the rules."""
         rules = ignore_rules(self.path)
+        self.dir_ignored = is_ignored(
+            os.path.basename(self.path), self.path, True, rules
+        )
         for e in self.entries:
-            e.ignored = is_ignored(e, rules)
+            e.ignored = self.dir_ignored or is_ignored(
+                e.name, e.path, e.is_dir, rules
+            )
 
     def action_ignore_nearest(self):
         e = self.selected()
@@ -505,6 +660,20 @@ class App:
         self.status = f"DELETE {self.rel(e)} [{human(e.size)}]? press y to confirm"
         self._confirm = ("delete", e)
 
+    def action_create_ignore(self):
+        file = os.path.join(self.path, IGNORE_FILE)
+        if os.path.isfile(file):
+            self.status = f"{IGNORE_FILE} already exists here"
+            return
+        try:
+            with open(file, "w") as f:
+                f.write("# kopiadu\n")
+        except OSError as exc:
+            self.status = f"cannot create {file}: {exc.strerror}"
+            return
+        self.status = f"created {file}"
+        self._refresh_ignored()
+
     def action_refresh(self):
         self._scan(force=True)
         self.status = "refreshed"
@@ -527,7 +696,7 @@ class App:
         except curses.error:
             pass
         # footer: keys
-        footer = "  j/k move  Enter in  h up  i/I ignore  e/E ext  b shell  c cache  y copy  d del  r refresh  F1 help  F2 excl-caches  q quit"
+        footer = "  j/k move  Enter in  h up  i/I ignore  e/E ext  b shell  c cache  y copy  d del  r refresh  a disk  F1 help  F2 excl-caches  q quit"
         try:
             scr.addstr(h - 1, 0, footer[: w - 1])
         except curses.error:
@@ -538,7 +707,10 @@ class App:
         except curses.error:
             pass
         # header row identifying the columns
-        header = f"{'ty':>2}  name  {'scan':>4} {'bar':>14} {'size':>10} {'pct':>6}"
+        header = (
+            f"{'ty':>2}  name  {'scan':>4} {'bar':>14} "
+            f"{'backup':>10} {'disk':>10} {'pct':>6}"
+        )
         try:
             scr.addstr(1, 0, header[: w - 1], curses.A_BOLD)
         except curses.error:
@@ -564,19 +736,20 @@ class App:
                 except curses.error:
                     pass
             return
-        cache = sum(e.size for e in entries if e.is_cache) + sum(
-            e.cache for e in entries if not e.is_cache
-        )
+        # total = the sum of the backup column: bytes the backup would add
         if self.exclude_caches:
-            total = sum(e.size for e in entries) - cache or 1
+            total = sum(
+                (0 if e.ignored else e.bk - e.bk_c) for e in entries
+            )
         else:
-            total = sum(e.size for e in entries) or 1
+            total = sum(e.bk for e in entries if not e.ignored)
+        div = total or 1
         self.cursor = min(self.cursor, len(entries) - 1)
         if self.cursor < self.top:
             self.top = self.cursor
         if self.cursor >= self.top + rows:
             self.top = self.cursor - rows + 1
-        name_w = max(1, w - 43)
+        name_w = max(1, w - 53)
         for i in range(self.top, min(len(entries), self.top + rows)):
             e = entries[i]
             y = start + i - self.top
@@ -588,26 +761,29 @@ class App:
                 typ = "cd" if e.is_cache else "d"
             else:
                 typ = "f"
-            if self.exclude_caches:
-                if e.is_cache:
-                    disp = e.size
-                    pct = 0.0
-                else:
-                    disp = e.size - e.cache
-                    pct = 100.0 * disp / total
-            else:
-                disp = e.size
-                pct = 100.0 * disp / total
+            # the backup column shows the bytes the backup would add from
+            # this subtree (ignored entries and their contents count 0);
+            # the disk column is the local on-disk size; F2 also drops
+            # the cached bytes of each entry from the backup column
             if e.ignored:
-                disp = e.size
+                disp = 0
                 pct = 0.0
+            elif self.exclude_caches:
+                disp = e.bk - e.bk_c
+                pct = 100.0 * disp / div
+            else:
+                disp = e.bk
+                pct = 100.0 * disp / div
             bar = "#" * int(pct / 100 * 14)
             name = e.name
             if len(name) > name_w - 2:
                 name = name[: name_w - 3] + "…"
             if len(name) < name_w - 2:
                 name += " " * (name_w - 2 - len(name))
-            line = f"{typ:>2}  {name}  {scan:>4} {bar:>14} {human(disp):>10} {pct:5.1f}%"
+            line = (
+                f"{typ:>2}  {name}  {scan:>4} {bar:>14} "
+                f"{human(disp):>10} {human(e.size):>10} {pct:5.1f}%"
+            )
             attr = curses.A_REVERSE if i == self.cursor else curses.A_NORMAL
             if (e.is_cache or e.ignored) and i != self.cursor:
                 attr = self._dim
@@ -616,13 +792,14 @@ class App:
             except curses.error:
                 pass
         # totals
-        ignored = sum(1 for e in entries if e.ignored)
+        n_ignored = sum(1 for e in entries if e.ignored)
+        cache = sum(e.bk_c for e in entries if not e.ignored)
         if self.exclude_caches and cache:
             label = f"total {human(total)}  ({human(cache)} cache excluded)"
         else:
             label = f"total {human(total)}  {len(entries)} entries"
-        if ignored:
-            label += f"  {ignored} ignored"
+        if n_ignored:
+            label += f"  {n_ignored} ignored"
         try:
             scr.addstr(start + rows, 0, label[: w - 1])
         except curses.error:
@@ -638,10 +815,14 @@ class App:
             ("h / Left", "go to parent"),
             ("i / I", "ignore current dir in .kopiaignore (nearest / current)"),
             ("e / E", "ignore selection's extension in .kopiaignore (nearest / current)"),
-            ("dim", "already ignored by a .kopiaignore (incl. ancestors)"),
+            ("dim", "already ignored by a .kopiaignore (incl. ancestors); backup 0"),
+            ("backup", "bytes the backup would add; ignored dirs and their contents 0"),
+            ("disk", "local on-disk size; a toggles apparent vs allocated"),
+            ("a", "toggle the disk column (apparent vs allocated)"),
             ("b", "open a shell in this dir"),
             ("F2", "toggle excluding cache dirs"),
             ("c", "write CACHEDIR.TAG (cache dir)"),
+            ("n", "create empty .kopiaignore here"),
             ("y", "copy path"),
             ("d", "delete"),
             ("r", "refresh"),
@@ -679,15 +860,17 @@ class App:
             self._confirm = None
             if key in (ord("y"), ord("Y")):
                 if kind == "delete":
-                    try:
-                        if e.is_dir:
-                            shutil.rmtree(e.path)
-                        else:
-                            os.remove(e.path)
-                        self.status = f"deleted {self.rel(e)}"
-                    except OSError as exc:
-                        self.status = f"delete failed: {exc}"
-                    self._scan(force=True)
+                    if self._deleting:
+                        self.status = "delete already in progress"
+                    else:
+                        label = self.rel(e)
+                        self._deleting = True
+                        self.status = f"deleting {label} ..."
+                        threading.Thread(
+                            target=self._delete_worker,
+                            args=(e.path, e.is_dir, label),
+                            daemon=True,
+                        ).start()
             else:
                 self.status = "cancelled"
             return
@@ -714,6 +897,10 @@ class App:
             self.action_shell()
         elif key == ord("c"):
             self.action_cache()
+        elif key == ord("a"):
+            self._toggle_mode()
+        elif key == ord("n"):
+            self.action_create_ignore()
         elif key == curses.KEY_F2:
             self.exclude_caches = not self.exclude_caches
             self.status = (
@@ -730,11 +917,31 @@ class App:
         elif key == curses.KEY_F1:
             self._help = True
 
+    def _delete_worker(self, path, is_dir, label):
+        try:
+            if is_dir:
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            self._delete_result = f"deleted {label}"
+        except OSError as exc:
+            self._delete_result = f"delete failed: {exc}"
+
+    def _tick(self):
+        """Drain a finished background delete and rescan."""
+        res = self._delete_result
+        if res is not None:
+            self._delete_result = None
+            self._deleting = False
+            self.status = res
+            self._scan(force=True)
+
     def run(self):
         self._scan()
         self._confirm = None
         self.quit = False
         while not self.quit:
+            self._tick()
             self.draw()
             self.stdscr.refresh()
             self.handle_key(self.stdscr.getch())
