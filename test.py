@@ -382,6 +382,37 @@ def main():
     assert "0 B" in trow[-1][2], trow[-1][2]
     shutil.rmtree(d)
 
+    # 18. pattern engine: gitignore semantics (negation, anchoring, dir-only)
+    rules = [("/base", ["*.log", "!keep.log"])]
+    assert kd.is_ignored("keep.log", "/base/keep.log", False, rules) is False
+    assert kd.is_ignored("other.log", "/base/other.log", False, rules) is True
+    # a leading slash anchors to the ignore file's own directory
+    assert kd.pattern_matches("/foo", "foo", True, "foo") is True
+    assert kd.pattern_matches("/foo", "foo", True, "a/foo") is False
+    # a trailing slash matches directories only
+    assert kd.pattern_matches("build/", "build", True, "build") is True
+    assert kd.pattern_matches("build/", "build", False, "build") is False
+
+    # 19. toggling an ignore rescans the tree: the backup column updates
+    # and the cursor stays on the entry (the re-scan is force=True, so the
+    # old cached sizes are gone; without C3 the row would keep 0 B)
+    d = tempfile.mkdtemp()
+    os.makedirs(os.path.join(d, "sub"))
+    with open(os.path.join(d, "sub", "big.bin"), "wb") as f:
+        f.write(b"x" * 4000)
+    with open(os.path.join(d, ".kopiaignore"), "w") as f:
+        f.write("sub/\n")
+    a, scr = make_app(d, [], sel="sub")
+    sub = [e for e in a.entries if e.name == "sub"][0]
+    assert sub.ignored and sub.bk == 0, (sub.ignored, sub.bk)
+    a.handle_key(ord("I"))  # comments out sub/ -> no longer ignored
+    wait_scan(a)
+    sub = [e for e in a.entries if e.name == "sub"][0]
+    assert not sub.ignored and sub.bk == 4000, (sub.ignored, sub.bk)
+    assert a.selected().name == "sub", a.selected()
+    assert "#sub/" in open(os.path.join(d, ".kopiaignore")).read()
+    shutil.rmtree(d)
+
     print("all checks passed")
     shutil.rmtree(root)
 

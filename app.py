@@ -45,7 +45,7 @@ def read_patterns(file):
     try:
         with open(file) as fh:
             return [ln.strip() for ln in fh
-                    if ln.strip() and not ln.startswith("#")]
+                    if ln.strip() and not ln.strip().startswith("#")]
     except OSError:
         return []
 
@@ -54,7 +54,7 @@ def ignore_rules(path):
     """Collect .kopiaignore files from path and its ancestors, up to home.
 
     Returns a list of (base_dir, patterns); each rule applies to paths
-    relative to the file's directory.
+    relative to the file's directory. The list is deepest-first.
     """
     home = os.path.expanduser("~")
     rules = []
@@ -72,49 +72,80 @@ def ignore_rules(path):
 
 
 def pattern_matches(pat, name, is_dir, rel):
-    """gitignore-style: one pattern against one entry, rel = path to base.
+    """gitignore/kopia-style: one pattern against one entry.
 
-    For a file, the dir components of its path are checked, so `foo/`
-    covers `foo/bar` and `foo/bar/baz` (the file's own last component
-    is not a dir).
+    ``rel`` is the entry's path relative to the ignore file's directory.
+    A trailing ``/`` makes the pattern directory-only. A leading ``/`` or
+    an internal ``/`` anchors the pattern to the ignore file's directory;
+    otherwise it matches at any depth. ``**`` as a whole component matches
+    zero or more path components. A file matches when its own path matches,
+    or when any ancestor directory matches (a directory rule covers
+    everything inside it).
     """
-    if pat.startswith("/"):
-        return False
     dir_only = pat.endswith("/")
     if dir_only:
-        pat = pat.rstrip("/")
-    if pat.startswith("**/"):
-        pat = pat[3:]
-    if "/" not in pat:
-        if is_dir:
-            return fnmatch.fnmatch(name, pat)
-        # a file: its own basename matches only non-dir-only patterns;
-        # any dir component matches regardless (dir rule covers the dir)
-        if dir_only:
+        pat = pat[:-1]
+    if not pat:
+        return False
+    anchored = pat.startswith("/") or "/" in pat
+    if pat.startswith("/"):
+        pat = pat[1:]
+    pat_comps = [c for c in pat.split("/") if c]
+    rel_comps = [c for c in rel.split("/") if c]
+    if not pat_comps:
+        return False
+
+    def match_comps(pcomps, scomps):
+        if not pcomps:
+            return not scomps
+        head = pcomps[0]
+        if head == "**":
             return any(
-                fnmatch.fnmatch(c, pat) for c in rel.split("/")[:-1]
+                match_comps(pcomps[1:], scomps[k:])
+                for k in range(len(scomps) + 1)
             )
-        return any(fnmatch.fnmatch(c, pat) for c in rel.split("/"))
-    if not is_dir:
-        parts = rel.split("/")[:-1]
-        return parts and (
-            fnmatch.fnmatch("/".join(parts), pat)
-            or any(fnmatch.fnmatch(p, pat) for p in parts)
+        if not scomps:
+            return False
+        return fnmatch.fnmatch(scomps[0], head) and match_comps(
+            pcomps[1:], scomps[1:]
         )
-    return fnmatch.fnmatch(rel, pat) or rel.endswith("/" + pat)
+
+    def match_path(scomps):
+        if anchored:
+            return match_comps(pat_comps, scomps)
+        return any(
+            match_comps(pat_comps, scomps[i:]) for i in range(len(scomps))
+        )
+
+    if is_dir:
+        return match_path(rel_comps)
+    if not dir_only and match_path(rel_comps):
+        return True
+    # a file is also covered when one of its ancestor directories matches
+    return any(match_path(rel_comps[:i]) for i in range(1, len(rel_comps)))
 
 
 def is_ignored(name, path, is_dir, rules):
-    """Whether the entry is covered by any of the collected ignore rules."""
-    for base, pats in rules:
+    """Whether the entry is covered by the collected ignore rules.
+
+    gitignore semantics: a leading ``!`` negates a pattern (re-includes
+    the entry) and the last matching pattern wins. Deeper .kopiaignore
+    files take precedence; ignore_rules() returns them deepest-first, so
+    rules are evaluated shallowest-first.
+    """
+    ignored = False
+    for base, pats in reversed(rules):
         try:
             rel = os.path.relpath(path, base)
         except ValueError:
             continue
         for pat in pats:
+            negated = pat.startswith("!")
+            if negated:
+                pat = pat[1:]
             if pattern_matches(pat, name, is_dir, rel):
-                return True
-    return False
+                ignored = not negated
+    return ignored
 
 
 class Entry:
@@ -205,6 +236,14 @@ class App:
                 children = list(it)
         except OSError:
             children = []
+        # preserve the user's selection across a re-scan of the same dir
+        if (
+            self._pending_select is None
+            and self.entries
+            and 0 <= self.cursor < len(self.entries)
+            and os.path.dirname(self.entries[self.cursor].path) == path
+        ):
+            self._pending_select = (path, self.entries[self.cursor].name)
         self.entries = []
         rules = ignore_rules(path)
         prev = {e.path: e for e in self._cache.get(path, [])}
@@ -351,8 +390,9 @@ class App:
                                         is_cache = True
                             except OSError:
                                 continue
-                entry.size = self._display(meta)
-                entry.bk = meta["bk"]
+                if parent is None:
+                    entry.size = self._display(meta)
+                    entry.bk = meta["bk"]
                 meta["children"] = children
                 meta["is_cache"] = is_cache
                 for p, child in children.items():
@@ -373,11 +413,13 @@ class App:
                         parent["cache_d"] += meta["cache_d"]
                         parent["bk_c"] += meta["bk_c"]
                     parent["bk"] += meta["bk"]
+                    if parent is root:
+                        entry.size = self._display(root)
+                        entry.bk = root["bk"]
                 else:
                     if meta["is_cache"]:
-                        root["cache_a"] += meta["total_a"]
-                        root["cache_d"] += meta["total_d"]
-                        root["bk_c"] += meta["bk"]
+                        root["cache_a"] = meta["total_a"]
+                        root["cache_d"] = meta["total_d"]
                     self._set_sizes(entry, root)
         return True
 
@@ -404,6 +446,8 @@ class App:
         self.mode = "disk" if self.mode == "apparent" else "apparent"
         for entries in list(self._cache.values()) + [self.entries]:
             for e in entries:
+                if e.state != "done":
+                    continue
                 if self.mode == "apparent":
                     e.size, e.cache = e.size_a, e.cache_a
                 else:
@@ -484,6 +528,10 @@ class App:
         """
         if pattern is None:
             pattern = self.ignore_pattern(entry, os.path.dirname(file))
+        # a pattern starting with '#' would be an inert comment line
+        if pattern.startswith("#"):
+            self.status = f"refusing pattern starting with '#': {pattern}"
+            return "denied"
         commented = "#" + pattern
         rel = os.path.relpath(entry.path, os.path.dirname(file))
         if not os.path.isfile(file):
@@ -501,16 +549,18 @@ class App:
             self.status = f"cannot read {file}: {exc.strerror}"
             return "denied"
         for line in lines:
+            line = line.strip()
             if line.startswith("#") or line == pattern:
                 continue
             if any(c in pattern for c in "*?["):
-                # a glob pattern is not redundant with other lines
+                # a glob pattern adds coverage beyond an exact line
                 continue
             if pattern_matches(line, entry.name, entry.is_dir, rel):
                 return None
         out = []
         state = None
-        for line in lines:
+        for raw in lines:
+            line = raw.strip()
             if line == pattern:
                 out.append(commented)
                 state = "off"
@@ -518,7 +568,7 @@ class App:
                 out.append(pattern)
                 state = "on"
             else:
-                out.append(line)
+                out.append(raw)
         if state is None:
             out.append(pattern)
             state = "on"
@@ -542,7 +592,12 @@ class App:
             self.status = f"ignored {what}: commented out in {label}"
         elif state is None:
             self.status = f"already ignored by {label}: {what}"
-        self._refresh_ignored()
+        if state in ("on", "off"):
+            # ignore rules changed: cached backup sizes are stale
+            self._cache.clear()
+            self._scan(force=True)
+        else:
+            self._refresh_ignored()
 
     def _refresh_ignored(self):
         """Recompute the ignored flags of the current view from the rules."""
@@ -614,10 +669,16 @@ class App:
             self.status = f"already tagged: {self.rel(e)}"
             e.is_cache = True
             return
-        with open(tag, "w") as f:
-            f.write(CACHE_TAG_CONTENT)
+        try:
+            with open(tag, "w") as f:
+                f.write(CACHE_TAG_CONTENT)
+        except OSError as exc:
+            self.status = f"cannot write {tag}: {exc.strerror}"
+            return
         e.is_cache = True
         self.status = f"marked cache: {self.rel(e)}"
+        # the tag changes cache accounting; rescan to refresh bk/bk_c
+        self._scan(force=True)
 
     def action_shell(self):
         """Open a shell in the current directory; refresh after it exits."""
@@ -754,7 +815,11 @@ class App:
             e = entries[i]
             y = start + i - self.top
             if self.scanning:
-                scan = ">" if e.state == "active" else "…"
+                scan = (
+                    ">" if e.state == "active"
+                    else "…" if e.state == "pending"
+                    else " "
+                )
             else:
                 scan = " "
             if e.is_dir:
