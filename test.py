@@ -413,6 +413,59 @@ def main():
     assert "#sub/" in open(os.path.join(d, ".kopiaignore")).read()
     shutil.rmtree(d)
 
+    # 20. terminfo fallback for a stripped environment (running under sudo the
+    # terminfo database path and a custom TERM can be lost, so curses would die
+    # in setupterm()); uses a fake terminfo db, never the real HOME
+    db = tempfile.mkdtemp()
+    for t in ("xterm", "vt100"):
+        os.makedirs(os.path.join(db, t[0]), exist_ok=True)
+        open(os.path.join(db, t[0], t), "wb").close()
+    saved = {k: os.environ.get(k) for k in ("TERM", "TERMINFO", "TERMINFO_DIRS")}
+    try:
+        os.environ.pop("TERMINFO", None)
+        os.environ["TERMINFO_DIRS"] = db
+        assert kd.terminfo_present("vt100", [db]) is True
+        assert kd.terminfo_present("nope", [db]) is False
+        # a TERM with no on-disk entry (a custom ssh terminal) picks a fallback
+        assert kd.prepare_terminal("weird-custom-term") in kd.TERM_FALLBACKS
+        # a present entry is preserved
+        assert kd.prepare_terminal("vt100") == "vt100"
+        # the system databases are now on the search path
+        assert db in os.environ["TERMINFO_DIRS"].split(":")
+        assert any(p in os.environ["TERMINFO_DIRS"] for p in kd.TERMINFO_DIRS)
+        # is_term_error separates terminfo failures from real curses bugs
+        assert kd.is_term_error(kd.curses.error("setupterm: no terminfo"))
+        assert not kd.is_term_error(kd.curses.error("bad window"))
+
+        # run_curses retries with a safe fallback TERM after a setupterm error,
+        # then runs the app once the terminal resolves (fake wrapper: 1st fails,
+        # 2nd returns). Only the fake db is on the path, so the fallback exists.
+        seen = []
+
+        def fake_wrapper(func, *a):
+            seen.append(os.environ["TERM"])
+            if len(seen) == 1:
+                raise kd.curses.error("setupterm: could not find terminfo database")
+            return "ran"
+
+        real_wrapper = kd.curses.wrapper
+        kd.curses.wrapper = fake_wrapper
+        os.environ["TERM"] = "weird-custom-term"
+        try:
+            result = kd.run_curses(lambda s: None)
+        finally:
+            kd.curses.wrapper = real_wrapper
+        assert result == "ran", result
+        assert len(seen) == 2 and seen[0] == "weird-custom-term", seen
+        assert seen[1] in kd.TERM_FALLBACKS, seen
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    shutil.rmtree(db)
+
     print("all checks passed")
     shutil.rmtree(root)
 

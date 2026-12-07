@@ -40,6 +40,112 @@ IGNORE_FILE = ".kopiaignore"
 CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_CONTENT = "Signature: 8a477f597d28d172789f06886806bcfd\n"
 
+# Compiled-capability databases probed when the caller's environment (typically
+# reset by sudo) no longer points curses at a terminfo directory.
+TERMINFO_DIRS = (
+    "/usr/share/terminfo",
+    "/usr/share/lib/terminfo",
+    "/etc/terminfo",
+    "/lib/terminfo",
+    "/usr/lib/terminfo",
+    "/usr/local/share/terminfo",
+    "/usr/local/etc/terminfo",
+)
+TERM_FALLBACKS = (
+    "xterm-256color",
+    "screen-256color",
+    "tmux-256color",
+    "xterm",
+    "vt100",
+    "ansi",
+)
+
+
+def terminfo_paths():
+    """Directories holding compiled terminfo entries, from env then system."""
+    paths = []
+
+    def add(part):
+        if part and part not in paths:
+            paths.append(part)
+
+    add(os.environ.get("TERMINFO"))
+    for part in (os.environ.get("TERMINFO_DIRS") or "").split(":"):
+        add(part)
+    for d in TERMINFO_DIRS:
+        add(d)
+    return paths
+
+
+def terminfo_present(term, paths):
+    """Whether a compiled terminfo entry for `term` exists under `paths`.
+
+    Entries live in a single-character subdirectory (the first character of the
+    name), which is the ncurses layout on the platforms this tool targets.
+    """
+    if not term:
+        return False
+    first = term[0]
+    return any(
+        os.path.isfile(os.path.join(base, first, term)) for base in paths
+    )
+
+
+def prepare_terminal(term=None):
+    """Point curses at a usable terminfo entry; return the chosen TERM.
+
+    Running under sudo/SSH resets the environment, which can drop the terminfo
+    database path and leave a custom TERM with no on-disk entry, so curses dies
+    in setupterm(). This restores the standard system databases and falls back
+    to a widely available entry when the current TERM is unset, dumb, or absent
+    on disk. Only environment variables are touched; no terminal is opened.
+    """
+    paths = terminfo_paths()
+    if paths:
+        os.environ["TERMINFO_DIRS"] = ":".join(paths)
+    current = term if term is not None else os.environ.get("TERM")
+    if current and current not in ("dumb", "unknown") and terminfo_present(current, paths):
+        os.environ["TERM"] = current
+        return current
+    for cand in TERM_FALLBACKS:
+        if terminfo_present(cand, paths):
+            os.environ["TERM"] = cand
+            return cand
+    return os.environ.get("TERM")
+
+
+def is_term_error(exc):
+    """Whether a curses error reflects terminfo/setupterm rather than a bug."""
+    m = str(exc).lower()
+    return (
+        "terminfo" in m
+        or "setupterm" in m
+        or "could not find terminal" in m
+    )
+
+
+def run_curses(func, *args):
+    """Run func under curses, retrying with safe TERM fallbacks on setupterm errors."""
+    tried = {os.environ.get("TERM")}
+    while True:
+        try:
+            return curses.wrapper(func, *args)
+        except KeyboardInterrupt:
+            return None
+        except curses.error as exc:
+            fallback = next(
+                (
+                    c
+                    for c in TERM_FALLBACKS
+                    if c not in tried and terminfo_present(c, terminfo_paths())
+                ),
+                None,
+            )
+            if fallback is None or not is_term_error(exc):
+                raise
+            tried.add(fallback)
+            os.environ["TERM"] = fallback
+
 
 def read_patterns(file):
     try:
@@ -1033,7 +1139,5 @@ if __name__ == "__main__":
             sys.exit(2)
     pos = [a for a in sys.argv[1:] if not a.startswith("--")]
     start = pos[0] if pos else os.path.expanduser("~")
-    try:
-        curses.wrapper(main, start, "--exclude-caches" in flags)
-    except KeyboardInterrupt:
-        pass
+    prepare_terminal()
+    run_curses(main, start, "--exclude-caches" in flags)
